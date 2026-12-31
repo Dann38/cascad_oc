@@ -20,7 +20,8 @@ from cascadoc_new import (
     Point, System, CharacteristicMesh,
     HypBlock, ODEBlock, PlainBoundaryBlock,
     ODESourceBlock, DeferredBoundaryBlock,
-    DeferredVariable, AnalyticVariable, NumericVariable,
+    DeferredVariable, LinkingVariable, AnalyticVariable, NumericVariable,
+    is_analytic, is_numeric, is_linking, is_deferred,
 )
 
 
@@ -53,8 +54,8 @@ def _register_common(sys: System, m: int = 40):
     sys.var_analytic('F1', lambda point: 0.0)
     sys.var_analytic('F2', lambda point: 0.0)
 
-    sys.var_analytic('x0', lambda point: x0_fn(point.s))
-    sys.var_analytic('y0', lambda point: y0_fn(point.s))
+    sys.var_analytic('x0', lambda point: x0_fn(point[0]))
+    sys.var_analytic('y0', lambda point: y0_fn(point[0]))
 
     sys.var_numeric('X', dim=2)
 
@@ -149,7 +150,7 @@ class TestDeferredBoundary(unittest.TestCase):
         err_x, err_y = [], []
         for node in mesh.nodes_center:
             x_num, y_num = node['X']
-            x_a, y_a = x_an(node.s, node.t), y_an(node.s, node.t)
+            x_a, y_a = x_an(node.point[0], node.point[1]), y_an(node.point[0], node.point[1])
             err_x.append(abs(x_num - x_a))
             err_y.append(abs(y_num - y_a))
 
@@ -194,7 +195,7 @@ class TestDeferredBoundary(unittest.TestCase):
         err_x, err_y = [], []
         for node in mesh.nodes_center:
             x_num, y_num = node['X']
-            x_a, y_a = x_an(node.s, node.t), y_an(node.s, node.t)
+            x_a, y_a = x_an(node.point[0], node.point[1]), y_an(node.point[0], node.point[1])
             err_x.append(abs(x_num - x_a))
             err_y.append(abs(y_num - y_a))
 
@@ -213,10 +214,10 @@ class TestDeferredBoundary(unittest.TestCase):
 
         diffs = []
         for node in mesh.nodes_center:
-            if node.s != S1:
+            if node.point[0] != S1:
                 continue
             x_num = node['X'][0]
-            x_a = x_an(S1, node.t)
+            x_a = x_an(S1, node.point[1])
             diffs.append(abs(x_num - x_a))
 
         max_diff = max(diffs) if diffs else 0.0
@@ -234,7 +235,7 @@ class TestDeferredBoundary(unittest.TestCase):
 
         diffs = []
         for node in mesh_def.nodes_center:
-            if node.s != S1:
+            if node.point[0] != S1:
                 continue
             x_def = node['X'][0]
             p = node.point
@@ -282,6 +283,60 @@ class TestDeferredVariable(unittest.TestCase):
         dv = sys.var_deferred('z', source='src')
         with self.assertRaises(RuntimeError):
             dv.at(Point(0.5, 0.1))
+
+
+class TestLinkingVariablePeek(unittest.TestCase):
+    """M1: ``peek`` — непадающий доступ; ``at`` — строгий (разные контракты)."""
+
+    def test_rename_alias(self):
+        """Старое имя — алиас нового класса."""
+        self.assertIs(DeferredVariable, LinkingVariable)
+
+    def test_predicates(self):
+        sys = System()
+        ana = sys.var_analytic('B', lambda point: 1.0)
+        num = sys.var_numeric('X', dim=1)
+        link = sys.var_deferred('Z', source='X')
+
+        self.assertTrue(is_analytic(ana) and not is_numeric(ana) and not is_linking(ana))
+        self.assertTrue(is_numeric(num) and not is_analytic(num) and not is_linking(num))
+        self.assertTrue(is_linking(link) and not is_analytic(link) and not is_numeric(link))
+        # алиас предиката
+        self.assertIs(is_deferred, is_linking)
+        self.assertTrue(is_deferred(link))
+
+    def test_peek_returns_none_when_value_absent_and_at_raises(self):
+        """Нет значения на слое: peek → None, at → RuntimeError."""
+        sys = System()
+        sys.var_numeric('src', dim=1)
+        link = sys.var_deferred('z', source='src')
+        p = Point(0.5, 0.1)
+
+        self.assertIsNone(link.peek(p))
+        with self.assertRaises(RuntimeError):
+            link.at(p)
+
+    def test_peek_returns_value_when_available(self):
+        """Значение посчитано: peek и at возвращают его."""
+        sys = System()
+        src = sys.var_numeric('src', dim=1)
+        link = sys.var_deferred('z', source='src')
+        p = Point(0.5, 0.1)
+        src.store(p, 7.0)
+
+        self.assertEqual(link.peek(p), 7.0)
+        self.assertEqual(link.at(p), 7.0)
+
+    def test_peek_is_non_falling(self):
+        """Непривязанная система / отсутствующий источник: peek → None, без исключений."""
+        unbound = LinkingVariable('z', 'src')
+        self.assertIsNone(unbound.peek(Point(0.0, 0.0)))
+
+        sys = System()
+        sys.var_numeric('src', dim=1)
+        missing = LinkingVariable('z', 'nonexistent')
+        missing.bind(sys)
+        self.assertIsNone(missing.peek(Point(0.0, 0.0)))
 
 
 class TestBlockDependencies(unittest.TestCase):

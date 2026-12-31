@@ -69,15 +69,25 @@ class NumericVariable(Variable):
         return self._data
 
 
-class DeferredVariable(Variable):
-    """Отложенная переменная: значение берётся из источника во время решения.
+class LinkingVariable(Variable):
+    """Связывающая (linking) переменная: значение берётся из источника во время решения.
 
     Объявляется по имени и размерности, но без формулы. При запросе ``at(point)``
     читает значение из ``source`` — ``NumericVariable``, которая заполняется
     блоком-производителем в ходе ``System.solve()``.
 
     Потребитель (например ``HypBlock`` или ``DeferredBoundaryBlock``) получает
-    значение лениво, на том слое ``t``, где оно уже посчитано.
+    значение по требованию, на том слое ``t``, где оно уже посчитано.
+
+    Контракты доступа:
+      * ``at(point)``  — строгий: бросает ``RuntimeError``, если система не
+        привязана, источник не найден или значение ещё не посчитано;
+      * ``peek(point)`` — непадающий: возвращает текущую оценку, если она
+        доступна на данном слое, иначе ``None``. Предназначен для итеративного
+        согласования связки (§8.2 плана v2, долг M5).
+
+    Переименована из ``DeferredVariable`` (M1, §4.3/§10.1); старое имя сохранено
+    как алиас ``DeferredVariable = LinkingVariable`` на переходный период.
     """
 
     def __init__(self, name: str, source_name: str, dim: int = 1):
@@ -91,30 +101,55 @@ class DeferredVariable(Variable):
     def at(self, point: Point) -> Optional[Union[float, np.ndarray]]:
         if self._system is None:
             raise RuntimeError(
-                f"DeferredVariable '{self.name}' not bound to a System")
+                f"LinkingVariable '{self.name}' not bound to a System")
         source = self._system.variables.get(self.source_name)
         if source is None:
             raise RuntimeError(
-                f"DeferredVariable '{self.name}': source "
+                f"LinkingVariable '{self.name}': source "
                 f"'{self.source_name}' not found")
         val = source.at(point)
         if val is None:
             raise RuntimeError(
-                f"DeferredVariable '{self.name}': source "
+                f"LinkingVariable '{self.name}': source "
                 f"'{self.source_name}' has no value at {point}. "
                 f"Producer block may not have run yet "
                 f"(check block dependencies).")
         return val
 
+    def peek(self, point: Point) -> Optional[Union[float, np.ndarray]]:
+        """Непадающий доступ к текущей оценке значения (M5, §8.2).
+
+        Возвращает текущее значение источника, если оно доступно на данном слое,
+        иначе ``None``. В отличие от ``at``, не бросает исключений: непривязанная
+        система, отсутствующий источник или ещё не посчитанное значение дают
+        ``None``.
+        """
+        if self._system is None:
+            return None
+        source = self._system.variables.get(self.source_name)
+        if source is None:
+            return None
+        return source.at(point)
+
+
+# Обратная совместимость (§10.1): старое имя на переходный период.
+DeferredVariable = LinkingVariable
+
 
 def is_analytic(var: Variable) -> bool:
+    """Вычисляемая (аналитическая) переменная."""
     return isinstance(var, AnalyticVariable)
 
 
 def is_numeric(var: Variable) -> bool:
+    """Численная переменная."""
     return isinstance(var, NumericVariable)
 
 
+def is_linking(var: Variable) -> bool:
+    """Связывающая (linking) переменная."""
+    return isinstance(var, LinkingVariable)
 
-def is_deferred(var: Variable) -> bool:
-    return isinstance(var, DeferredVariable)
+
+# Алиас для обратной совместимости (§4.3).
+is_deferred = is_linking

@@ -55,7 +55,22 @@ class TrapezoidalSolver(Solver):
 
     # ----------------------------------------------------------- coefficients
     def _const(self, name: str) -> float:
-        return float(self.sys.variables[name].at(Point(0.0, 0.0)))
+        """Геометрическая константа из переменной системы.
+
+        M6: ``C1``/``C2`` могут отсутствовать как переменные — тогда они
+        ВЫВОДЯТСЯ из ``hyperbolic_dynamics().C`` (диагональ), как и в
+        ``CharacteristicMesh`` (§3.1). ``C`` при этом НЕ копируется в ``System``.
+        """
+        var = self.sys.variables.get(name)
+        if var is not None:
+            return float(var.at(Point(0.0, 0.0)))
+        if name in ('C1', 'C2'):
+            dyn = self.sys.hyperbolic_dynamics()
+            if dyn is not None:
+                arr = np.asarray(dyn.C, dtype=float)
+                lam = arr if arr.ndim == 1 else np.diag(arr)
+                return float(abs(lam[0 if name == 'C1' else 1]))
+        raise KeyError(name)
 
     def _coef(self, name: str, point: Point) -> float:
         return float(self.sys.variables[name].at(point))

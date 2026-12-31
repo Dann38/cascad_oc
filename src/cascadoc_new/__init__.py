@@ -83,7 +83,7 @@
 характеристике), и шагом ОДУ, и гоняет итерации по слою до сходимости. Поэтому
 ``System.solve`` менять не обязательно (минимальный путь). Общий путь —
 SCC-группа ``[z_source, left_deferred]`` + послойная итерация в ``System.solve``
-+ ``Block.residual`` + ``DeferredVariable.peek`` (см. §6.2 плана).
++ ``Block.residual`` + ``LinkingVariable.peek`` (см. §6.2 плана).
 
 ЗАВИСИМОСТИ/ПОРЯДОК. Входной слой ``start_l/start_r`` заполняет только
 ``HypBlock.solve_layer(T0)``; поэтому граничным/связующим блокам нужен ЯВНЫЙ
@@ -92,7 +92,7 @@ SCC-группа ``[z_source, left_deferred]`` + послойная итерац
 
 ПРОБЕЛЫ (блокирующие для O(dt^2)): M1 контекстный ``ode_fn``
 (``blocks/ode_source.py:21``); M3 SCC + послойная итерация
-(``system/system.py:104-105`` и ``:118-121``); M5 ``DeferredVariable.peek``
+(``system/system.py:104-105`` и ``:118-121``); M5 ``LinkingVariable.peek``
 (``core/variable.py:100-107``). Детали и весь список M1–M8 — в
 ``.kilo/plans/1794223868393-case1-architecture.md`` и в заметках подпакетов
 ``problem/``, ``blocks/``, ``core/``, ``system/``.
@@ -103,30 +103,52 @@ SCC-группа ``[z_source, left_deferred]`` + послойная итерац
 ``Plotter.plot_field('X', component=0)``. См. ``viz/__init__.py``.
 """
 from .core import (Point, Variable, AnalyticVariable, NumericVariable,
-                    DeferredVariable, normalize_float, PRECISION)
-from .system import Node, System, Block
+                    LinkingVariable, DeferredVariable,
+                    is_analytic, is_numeric, is_linking, is_deferred,
+                    normalize_float, PRECISION)
+from .system import (Node, NodeClass, System, Block,
+                     CyclicDependencyError, ConvergenceSignalError)
 from .mesh import CharacteristicMesh
 from .solvers import Solver, TrapezoidalSolver
+from .expr import (Expr, VarRef, Const, Time, Call1d, var, as_expr, eval_expr,
+                   Add, Sub, Mul, Div, Pow, Neg, Comp, At, Apply)
+from .schemes import (FixedPointScheme, NewtonScheme, DefaultScheme,
+                      ExplicitEuler, ImplicitEuler, RK2, RK4,
+                      MeshPlan, scheme)
 from .blocks import (boundary_ode_step, boundary_plain_step,
                      HypBlock, ODEBlock, PlainBoundaryBlock,
                      ODESourceBlock, DeferredBoundaryBlock,
-                     CoupledBoundaryBlock, ODEContext, call_ode_fn)
+                     CoupledBoundaryBlock, ODEContext, call_ode_fn,
+                     HypDiff, ODE)
 from .problem import build_hyp_system, build_hyp_blocks
-from .viz import Plotter, plot_mesh, plot_field, plot_slice, plot_surface
+from .viz import (Plotter, plot_mesh, plot_field, plot_slice, plot_surface,
+                  plot_scheme_map, scheme_legend, plot_unknown, plot_residual)
 
 __all__ = [
     'Point',
-    'Variable', 'AnalyticVariable', 'NumericVariable', 'DeferredVariable',
+    'Variable', 'AnalyticVariable', 'NumericVariable',
+    'LinkingVariable', 'DeferredVariable',
+    'is_analytic', 'is_numeric', 'is_linking', 'is_deferred',
     'Node',
+    'NodeClass',
     'System',
     'Block',
+    'CyclicDependencyError',
+    'ConvergenceSignalError',
     'CharacteristicMesh',
     'Solver', 'TrapezoidalSolver',
+    'Expr', 'VarRef', 'Const', 'Time', 'Call1d', 'var', 'as_expr', 'eval_expr',
+    'Add', 'Sub', 'Mul', 'Div', 'Pow', 'Neg', 'Comp', 'At', 'Apply',
+    'FixedPointScheme', 'NewtonScheme',
+    'DefaultScheme', 'ExplicitEuler', 'ImplicitEuler', 'RK2', 'RK4',
+    'MeshPlan', 'scheme',
     'HypBlock', 'ODEBlock', 'PlainBoundaryBlock',
     'ODESourceBlock', 'DeferredBoundaryBlock',
     'CoupledBoundaryBlock', 'ODEContext', 'call_ode_fn',
+    'HypDiff', 'ODE',
     'boundary_ode_step', 'boundary_plain_step',
     'build_hyp_system', 'build_hyp_blocks',
     'Plotter', 'plot_mesh', 'plot_field', 'plot_slice', 'plot_surface',
+    'plot_scheme_map', 'scheme_legend', 'plot_unknown', 'plot_residual',
     'normalize_float', 'PRECISION',
 ]

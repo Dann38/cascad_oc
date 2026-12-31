@@ -16,5 +16,6 @@
 до создания сетки обязателен — его обеспечивает ``build_hyp_system``.
 """
 from .mesh import CharacteristicMesh
+from ..system.node import NodeClass
 
-__all__ = ['CharacteristicMesh']
+__all__ = ['CharacteristicMesh', 'NodeClass']

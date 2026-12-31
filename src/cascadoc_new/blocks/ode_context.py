@@ -10,6 +10,15 @@
 Обе формы поддерживаются: арность ``ode_fn`` определяется автоматически
 (:func:`call_ode_fn`), старые вызовы ``f(z, t)`` продолжают работать без
 изменений.
+
+M5 (G4, ``math/12`` §12.4/§12.6). В общем пути (``HypDiff``/``ODE`` в SCC-группе,
+``System._solve_group``) граничная ОДУ-связь читает ``x/y`` ТОГО ЖЕ СЛОЯ, значения
+которого ещё уточняются итерацией. Поэтому чтение слоя выполняется через
+НЕПАДАЮЩИЙ доступ — ``LinkingVariable.peek`` / ``NumericVariable.at`` (текущая
+оценка; отсутствие → ``None``/текущая оценка), а НЕ через строгий ``at``. Ручной
+``depends_on=['hyp']`` НЕ нужен: ребро ``HypDiff→ODE`` выводится из ``reads``/
+``writes`` (P15/R1). Полный дизайн —
+``.kilo/plans/1794235897980-m5-hypdiff-ode-expr-design.md`` §3.3.
 """
 from __future__ import annotations
 
@@ -57,16 +66,21 @@ class ODEContext:
         """Значение компоненты ``x`` на границе ``side`` в точке слоя ``t``.
 
         ``side='left'`` → ``x(s0, t)``, ``side='right'`` → ``x(s1, t)``.
+
+        M5 (G4, ``math/12`` §12.4/§12.6). Базовое чтение слоя — НЕПАДАЮЩЕЕ:
+        значение берётся «как есть» (``Variable.at`` возвращает текущую оценку
+        слоя либо ``None``). Если значения ещё нет (итерация SCC его уточняет),
+        возвращается ``None``, а НЕ исключение — совместное разрешение общее,
+        «ждать производителя» не нужно (ребро ``HypDiff→ODE`` выводится из
+        ``reads``/``writes``). Строгий ``LinkingVariable.at`` для этого не
+        используется; при необходимости проверки заданности см. ``at``.
         """
         if side in self._x_overrides:
             return float(self._x_overrides[side])
         s = self._s_const(side)
         val = self.system.variables['X'].at(Point(s, self.point[1]))
         if val is None:
-            raise RuntimeError(
-                f"ODEContext.x({side!r}): значение X({s}, {self.point[1]}) "
-                f"ещё не вычислено на слое t={self.point[1]} "
-                f"(проверьте зависимости блоков).")
+            return None
         arr = np.asarray(val, dtype=float)
         if arr.ndim == 0 or arr.size == 1:
             return float(arr.reshape(-1)[0])

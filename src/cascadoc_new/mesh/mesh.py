@@ -7,18 +7,23 @@ ds/dt = +C1 и ds/dt = -C2. Каждый узел — точка (Point), при
 
 Классы узлов (входная граница — t = T0, выходная — t = T1):
     center   — узлы области (S0 <= s <= S1, T0 <= t <= T1);
-    start_l  — узлы на входной границе t = T0 (семейство характеристик L);
-    start_r  — узлы на входной границе t = T0 (семейство характеристик R);
-    final_l  — узлы на выходной границе t = T1 (семейство характеристик L);
-    final_r  — узлы на выходной границе t = T1 (семейство характеристик R).
+    start_l  — узлы на входной границе t = T0 (нить y, i=const);
+    start_r  — узлы на входной границе t = T0 (нить x, j=const);
+    final_l  — узлы на выходной границе t = T1 (нить x);
+    final_r  — узлы на выходной границе t = T1 (нить y).
+
+Метки ``l``/``r`` — метки СЕМЕЙСТВ (нитей), а не «лево/право»: класс слоя
+разрешается пер-узлово по нити/индексам ``(i,j)`` (``classify``/``classify_node``/
+``classify_index``); сторона ``σ`` используется лишь как tie-break цветовой
+карты, когда нить вырождена (на входном/выходном слое обе нити дают ``∅``).
 """
 from __future__ import annotations
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
 from ..system.system import System
-from ..system.node import Node
+from ..system.node import Node, NodeClass
 from ..core.point import Point
 from ..core.utils import normalize_float
 
@@ -35,6 +40,10 @@ _GROUPS = (_CENTER, _START_L, _START_R, _FINAL_L, _FINAL_R)
 class CharacteristicMesh:
     def __init__(self, system: System, m: int = None, h: float = None) -> None:
         self.system = system
+        # M5: последняя построенная сетка становится «известной» системе —
+        # блоки ``HypDiff``/``ODE`` берут из неё геометрию/топологию (fluent-API
+        # без явной передачи mesh). Аддитивно; путь v1 не меняется.
+        system._mesh = self
 
         # Геометрические параметры берём из системы (единый источник правды).
         self.C1 = self._const('C1')
@@ -50,7 +59,37 @@ class CharacteristicMesh:
 
     # ------------------------------------------------------------------ setup
     def _const(self, name: str) -> float:
-        return float(self.system.variables[name].at(Point(0.0, 0.0)))
+        """Геометрическая константа из переменной системы (единый источник).
+
+        M6: ``C1``/``C2`` могут отсутствовать как переменные — тогда они
+        ВЫВОДЯТСЯ из ``hyperbolic_dynamics().C`` (диагональ). ``System`` при этом
+        НЕ хранит ``C``; мост «динамика → геометрия» — здесь (§3.1, §6.4.6).
+        """
+        var = self.system.variables.get(name)
+        if var is not None:
+            return float(var.at(Point(0.0, 0.0)))
+        if name in ('C1', 'C2'):
+            return self._speed_from_dynamics(name)
+        raise KeyError(
+            f"CharacteristicMesh: переменная {name!r} не найдена в системе.")
+
+    def _speed_from_dynamics(self, name: str) -> float:
+        """``C1``/``C2`` из регистрированной гиперболической динамики (M6).
+
+        Берётся ``hyperbolic_dynamics().C`` (единственное место ``C``) и его
+        диагональ: ``C1 = |diag[0]|``, ``C2 = |diag[1]|``. Отсутствие динамики —
+        явная ошибка (не молчать: неоткуда вывести скорости).
+        """
+        dyn = self.system.hyperbolic_dynamics()
+        if dyn is None:
+            raise ValueError(
+                f"CharacteristicMesh: {name} не задана переменной и нет "
+                "зарегистрированной гиперболической динамики (HypDiff) — "
+                "неоткуда вывести скорости C1/C2 (§3.1).")
+        arr = np.asarray(dyn.C, dtype=float)
+        lam = arr if arr.ndim == 1 else np.diag(arr)
+        idx = 0 if name == 'C1' else 1
+        return float(abs(lam[idx]))
 
     def _setup_discretization(self, m: Optional[int], h: Optional[float]) -> None:
         self.Sc = (self.S1 + self.S0) / 2
@@ -148,6 +187,174 @@ class CharacteristicMesh:
             setattr(self, group, mapping)
             setattr(self, 'order_' + group, order)
             setattr(self, 'nodes_' + group, nodes)
+
+        # Точки каждой семейной группы — для l/r-меток ``classify`` (§4.5).
+        self._family_points: Dict[str, Set[Point]] = {
+            group: {node.point for node in getattr(self, 'nodes_' + group)}
+            for group in _GROUPS
+        }
+
+        # Обратная карта «точка → индекс (i, j)» для ПЕР-УЗЛОВОЙ классификации
+        # (R3): на характеристической сетке индекс точки однозначен (§11.0).
+        # ``center`` идёт первым (см. ``_GROUPS``), поэтому «реальный» индекс
+        # узла приоритетнее проекций слоёв.
+        self._point_index: Dict[Point, Tuple[int, int]] = {}
+        for group in _GROUPS:
+            for (i, j) in getattr(self, 'order_' + group):
+                self._point_index.setdefault(
+                    getattr(self, group)[(i, j)].point, (i, j))
+
+    # ------------------------------------------------------ классификация (M3)
+    # Нити семейств (RELEASE_v2 §5.6.3.2, §11.0): нить ``x`` (λ=−c1, j=const)
+    # и нить ``y`` (λ=+c2, i=const). Псевдонимы ``r``↔``x``, ``l``↔``y``
+    # (совпадают с полями ``Neighbours``: ``right``=−c1/x, ``left``=+c2/y).
+    _THREAD_X = ('x', 'r')
+    _THREAD_Y = ('y', 'l')
+
+    def _thread_pred_index(self, i: int, j: int, family: str) -> Tuple[int, int]:
+        """Индекс предшественника ``n^-_f`` по нити ``family`` (меньший τ)."""
+        if family in self._THREAD_X:
+            return (int(i) + 1, int(j))
+        if family in self._THREAD_Y:
+            return (int(i), int(j) - 1)
+        raise ValueError(f"неизвестная нить семейства: {family!r}")
+
+    def _thread_succ_index(self, i: int, j: int, family: str) -> Tuple[int, int]:
+        """Индекс преемника ``n^+_f`` по нити ``family`` (больший τ)."""
+        if family in self._THREAD_X:
+            return (int(i) - 1, int(j))
+        if family in self._THREAD_Y:
+            return (int(i), int(j) + 1)
+        raise ValueError(f"неизвестная нить семейства: {family!r}")
+
+    def has_thread_predecessor(self, i: int, j: int, family: str) -> bool:
+        """``n^-_f ≠ ∅``: предшественник по нити ``family`` лежит в области."""
+        ii, jj = self._thread_pred_index(i, j, family)
+        return self.is_from_center(ii, jj)
+
+    def has_thread_successor(self, i: int, j: int, family: str) -> bool:
+        """``n^+_f ≠ ∅``: преемник по нити ``family`` лежит в области."""
+        ii, jj = self._thread_succ_index(i, j, family)
+        return self.is_from_center(ii, jj)
+
+    def has_thread_neighbours(self, i: int, j: int, family: str) -> bool:
+        """``Mid_f`` в индексной форме: оба соседа по нити ``family`` (§5.6.3.2)."""
+        return (self.has_thread_predecessor(i, j, family)
+                and self.has_thread_successor(i, j, family))
+
+    def mid_thread(self, point: Point, family: Optional[str] = None) -> bool:
+        """Пер-семейный ``Mid_f(point)`` (§5.6.3.2): ``(n^-_f≠∅)∧(n^+_f≠∅)``.
+
+        Опирается на **индексы/смежность** (``is_from_center``), а не только на
+        координаты (R1). ``family=None`` → конъюнкция обеих нитей (эквивалент
+        «внутренности», Следствие 11.2). Для точек вне сетки — документированный
+        координатный fallback ``S0<σ<S1 ∧ T0<τ<T1``.
+        """
+        idx = self._point_index.get(point)
+        if idx is None:
+            s, t = point[0], point[1]
+            return (self.S0 < s < self.S1) and (self.T0 < t < self.T1)
+        i, j = idx
+        if family in self._THREAD_X or family in self._THREAD_Y:
+            return self.has_thread_neighbours(i, j, family)
+        return (self.has_thread_neighbours(i, j, 'x')
+                and self.has_thread_neighbours(i, j, 'y'))
+
+    def collect_thread_missing(self, i: int, j: int, start: bool) -> Tuple[bool, bool]:
+        """``(y_missing, x_missing)`` — отсутствие соседа по нити на слое."""
+        if start:
+            return (not self.has_thread_predecessor(i, j, 'y'),
+                    not self.has_thread_predecessor(i, j, 'x'))
+        return (not self.has_thread_successor(i, j, 'y'),
+                not self.has_thread_successor(i, j, 'x'))
+
+    def _resolve_layer_class(self, start: bool, y_missing: bool, x_missing: bool,
+                             point: Point) -> NodeClass:
+        """Разрешить класс слоя ПЕР-УЗЛОВО по нити (§5.6.3.2, R3).
+
+        ``y_missing``/``x_missing`` — отсутствие соседа (``n^-_f`` при
+        ``τ=T0``, ``n^+_f`` при ``τ=T1``). Если нить различима — берётся её
+        класс. При вырожденности (на входном/выходном слое **обе** нити дают
+        ``∅``, Утв.11.3) — соглашение по стороне σ как ``tie-break`` цветовой
+        карты (на покрытие κ не влияет, §11.2/§11.7).
+        """
+        if start:
+            cls_l, cls_r = NodeClass.START_L, NodeClass.START_R
+            cls_y, cls_x = NodeClass.START_L, NodeClass.START_R
+        else:
+            cls_l, cls_r = NodeClass.FINAL_L, NodeClass.FINAL_R
+            # имена групп финального слоя: ``final_l`` ← нить x, ``final_r`` ← y
+            cls_y, cls_x = NodeClass.FINAL_R, NodeClass.FINAL_L
+        if y_missing and not x_missing:
+            return cls_y
+        if x_missing and not y_missing:
+            return cls_x
+        return cls_l if point[0] <= self.Sc else cls_r
+
+    def _layer_class(self, point: Point, idx: Optional[Tuple[int, int]],
+                     start: bool) -> NodeClass:
+        """Класс слоя: пер-узлово по нити, если известен индекс (R3)."""
+        if idx is None:
+            # point-only fallback (вне контекста сетки): соглашение по стороне.
+            if start:
+                return (NodeClass.START_L if point[0] <= self.Sc
+                        else NodeClass.START_R)
+            return (NodeClass.FINAL_L if point[0] <= self.Sc
+                    else NodeClass.FINAL_R)
+        i, j = idx
+        y_missing, x_missing = self.collect_thread_missing(i, j, start)
+        return self._resolve_layer_class(start, y_missing, x_missing, point)
+
+    def _classify(self, point: Point, idx: Optional[Tuple[int, int]]) -> NodeClass:
+        s, t = point[0], point[1]
+        if s == self.S0:
+            return NodeClass.BOUNDARY_LEFT
+        if s == self.S1:
+            return NodeClass.BOUNDARY_RIGHT
+        if t == self.T0:
+            return self._layer_class(point, idx, start=True)
+        if t == self.T1:
+            return self._layer_class(point, idx, start=False)
+        return NodeClass.CENTER
+
+    def classify(self, point: Point) -> NodeClass:
+        """Класс узла в точке ``point`` (RELEASE_v2 §4.5).
+
+        Приоритет: **граница** ``σ=S0``/``σ=S1`` → потом входной слой
+        ``τ=T0`` (start) → потом выходной слой ``τ=T1`` (final) → иначе
+        ``CENTER``.
+
+        Класс ``START_*``/``FINAL_*`` разрешается **пер-узлово по нити**
+        (через индекс ``(i,j)`` и смежность, R3); ``l``/``r`` — метки семейств,
+        не «лево/право». Если точка не сопоставлена индексу (вне контекста
+        сетки), используется документированный fallback по стороне ``σ``
+        (tie-break цвета; на покрытие κ не влияет).
+        """
+        return self._classify(point, self._point_index.get(point))
+
+    def classify_index(self, i: int, j: int,
+                       point: Optional[Point] = None) -> NodeClass:
+        """Класс узла по индексам ``(i, j)`` (пер-узловое разрешение, R3).
+
+        ``point`` опционален: при отсутствии вычисляется из индексов.
+        """
+        if point is None:
+            s, t = (float(x) for x in normalize_float(
+                self.__L @ np.array([i, j]) + self.__v))
+            point = Point(s, t)
+        return self._classify(point, (int(i), int(j)))
+
+    def classify_node(self, node) -> NodeClass:
+        """Класс узла ``Node`` (пер-узловое разрешение по его точке, R3)."""
+        return self._classify(node.point, self._point_index.get(node.point))
+
+    def all_nodes(self) -> List[Node]:
+        """Уникальные узлы сетки (объединение всех групп, без дублей по точке)."""
+        seen: Dict[Point, Node] = {}
+        for group in _GROUPS:
+            for node in getattr(self, 'nodes_' + group):
+                seen.setdefault(node.point, node)
+        return list(seen.values())
 
     # ------------------------------------------------------------- accessors
     def get_center_node(self, i: int, j: int) -> Node:

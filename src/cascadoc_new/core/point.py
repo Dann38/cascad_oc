@@ -53,16 +53,6 @@ class Point:
     def coords(self) -> Tuple:
         return self._coords
 
-    #: Удобные имена первых двух координат (s, t) для двумерных задач.
-    #: Сохранены для обратной совместимости со старым кодом/тестами.
-    @property
-    def s(self) -> float:
-        return self._coords[0]
-
-    @property
-    def t(self) -> float:
-        return self._coords[1]
-
     @property
     def dim(self) -> int:
         return len(self._coords)
